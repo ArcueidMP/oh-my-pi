@@ -10,10 +10,10 @@ import type { SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import { type ConvertToLlm, defaultConvertToLlm, getMessageFromEntry } from "./messages";
 import {
+	BASE_PROTECTED_TOOLS,
 	collectToolCallsById,
 	getToolResultMessage,
 	isProtectedToolResult,
-	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
 import { resolveReadTarget } from "./utils";
@@ -78,7 +78,7 @@ export interface PruneConfig extends CacheLookbackConfig {
 export const DEFAULT_PRUNE_CONFIG: PruneConfig = {
 	protectTokens: 40_000,
 	minimumSavings: 20_000,
-	protectedTools: ["skill", isSkillReadToolResult],
+	protectedTools: [...BASE_PROTECTED_TOOLS],
 	pruneUseless: true,
 };
 

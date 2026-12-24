@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Shake and tool-output pruning presets now keep answered `ask` calls and their results ([#24075](https://github.com/can1357/oh-my-pi/issues/24075)).
+
 ## [19.8.13] - 2026-12-24
 
 ### Added

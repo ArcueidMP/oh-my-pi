@@ -47,11 +47,11 @@ import type { AgentMessage } from "../types";
 import type { CustomMessageEntry, SessionEntry, SessionMessageEntry } from "./entries";
 import { invalidateMessageCache } from "./message-cache";
 import {
+	BASE_PROTECTED_TOOLS,
 	collectToolCallsById,
 	getToolResultMessage,
 	isArtifactRecoveryToolResult,
 	isProtectedToolResult,
-	isSkillReadToolResult,
 	type ProtectedToolMatcher,
 } from "./tool-protection";
 
@@ -101,7 +101,7 @@ export interface ShakeConfig {
 export const DEFAULT_SHAKE_CONFIG: ShakeConfig = {
 	protectTokens: 16_000,
 	minSavings: 4_000,
-	protectedTools: ["skill", isSkillReadToolResult, isArtifactRecoveryToolResult],
+	protectedTools: [...BASE_PROTECTED_TOOLS, isArtifactRecoveryToolResult],
 	fenceMinTokens: 400,
 };
 
@@ -114,7 +114,7 @@ export const DEFAULT_SHAKE_CONFIG: ShakeConfig = {
 export const AGGRESSIVE_SHAKE_CONFIG: ShakeConfig = {
 	protectTokens: 4_000,
 	minSavings: 0,
-	protectedTools: ["skill", isSkillReadToolResult],
+	protectedTools: [...BASE_PROTECTED_TOOLS],
 	fenceMinTokens: 400,
 };
 

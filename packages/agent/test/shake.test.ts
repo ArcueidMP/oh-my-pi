@@ -7,6 +7,7 @@ import {
 	applyShakeRegions,
 	collectAllShakeRegions,
 	collectShakeRegions,
+	DEFAULT_SHAKE_CONFIG,
 	planProgressiveShake,
 	RESCUE_SHAKE_CONFIG,
 	shakeRegionKey,
@@ -420,6 +421,41 @@ describe("planProgressiveShake", () => {
 		// A small input stays verbatim even when its output is elided.
 		const bash = bashCall.content[0];
 		expect(bash.type === "toolCall" && bash.arguments).toEqual({ command: "bun test" });
+	});
+
+	test.each([
+		["auto-shake", DEFAULT_SHAKE_CONFIG],
+		["manual /shake", AGGRESSIVE_SHAKE_CONFIG],
+		["a token budget it cannot meet", { ...AGGRESSIVE_SHAKE_CONFIG, targetTokens: 1 }],
+		["overflow rescue", RESCUE_SHAKE_CONFIG],
+	] as [string, ShakeConfig][])("keeps an answered ask form in the model's view: %s", (_case, config) => {
+		const options = (name: string) =>
+			`<fieldset><legend>What should happen to ${name}?</legend>${["keep", "move", "retire"]
+				.map(value => `<label><input type="radio" name="${name}" value="${value}"> ${value} ${name}</label>`)
+				.join("")}</fieldset>`;
+		const html = `<form>${["dns", "migration", "exposure", "login"].map(options).join("")}</form>`;
+		const answer =
+			'User answers:\n{\n  "dns": "retire",\n  "migration": "move",\n  "exposure": "keep",\n  "login": "keep"\n}';
+		const messages: AgentMessage[] = [
+			createAssistantMessage([{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html } }]),
+			toolResult("ask", answer, { toolCallId: "ask-1" }),
+		];
+		for (let i = 0; i < 30; i++) {
+			const id = `b-${i}`;
+			messages.push(
+				createAssistantMessage([{ type: "toolCall", id, name: "bash", arguments: { command: `step ${i}` } }]),
+				toolResult("bash", multilineOutput(`step-${i}`, 200), { toolCallId: id }),
+			);
+		}
+		const entries = messages.map(messageEntry);
+
+		const plan = planProgressiveShake(entries, tokenizer, config, { artifactId: "7" });
+		applyShakeRegions(plan.items);
+
+		expect(plan.toolResultsDropped + plan.toolResultsCompacted).toBeGreaterThan(0);
+		const [call, result] = entries.slice(0, 2).map(entry => convertMessageToLlm(entry.message));
+		expect(call?.content).toEqual([{ type: "toolCall", id: "ask-1", name: "ask", arguments: { html } }]);
+		expect(result?.content).toEqual([{ type: "text", text: answer }]);
 	});
 
 	test("collapses low-relevance paired (toolCall, toolResult) exchanges atomically to protect high-relevance turns", () => {
