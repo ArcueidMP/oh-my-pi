@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When the omp daemon hangs while starting, open sessions no longer start another one every second; they wait longer between attempts, as they do after a failed start ([#24061](https://github.com/can1357/oh-my-pi/issues/24061)).
+
 ## [19.8.14] - 2026-12-24
 
 ### Added

@@ -19,6 +19,7 @@ import {
 } from "../../src/daemon/paths";
 import {
 	DAEMON_PROTOCOL_VERSION,
+	DAEMON_WORKER_ARG,
 	type DaemonCompletionEvent,
 	type DaemonResults,
 	GLOBAL_SCOPE,
@@ -484,6 +485,37 @@ describe("daemon client", () => {
 		expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
 		expect(daemonLockHeld()).toBe(false);
 		expect(await fs.readFile(daemonStartFailurePath(), "utf8")).toBe(recorded);
+	});
+
+	it("starts one daemon when starts hang before running, then backs off", async () => {
+		const pidLog = path.join(harness.dir, "hung-pids");
+		const preload = path.join(harness.dir, "hang.ts");
+		await Bun.write(
+			preload,
+			`import * as fs from "node:fs";
+if (process.argv.includes(${JSON.stringify(DAEMON_WORKER_ARG)})) {
+	fs.appendFileSync(${JSON.stringify(pidLog)}, process.pid + "\\n");
+	Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 60_000);
+}
+`,
+		);
+		const hungPids = async () => (await fs.readFile(pidLog, "utf8")).trim().split("\n").map(Number);
+		const previousOptions = process.env.BUN_OPTIONS;
+		process.env.BUN_OPTIONS = `--preload ${preload}`;
+		try {
+			await expect(daemonClient()).rejects.toThrow(/did not answer at /);
+			harness.track(...(await hungPids()));
+			expect(await hungPids()).toHaveLength(1);
+
+			// The silent start counts as a failed one: the next caller is told so at once and spawns nothing.
+			const startedAt = Date.now();
+			await expect(daemonClient()).rejects.toThrow(/Next start attempt after/);
+			expect(Date.now() - startedAt).toBeLessThan(START_REJECT_BOUND_MS);
+			expect(await hungPids()).toHaveLength(1);
+		} finally {
+			if (previousOptions === undefined) delete process.env.BUN_OPTIONS;
+			else process.env.BUN_OPTIONS = previousOptions;
+		}
 	});
 
 	it("probeDaemon resolves undefined and starts nothing when no daemon runs", async () => {

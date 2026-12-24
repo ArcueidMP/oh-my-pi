@@ -1,9 +1,11 @@
 /**
  * Shared record of a daemon that could not start (`start-failure.json` in the
  * runtime dir). The lock holder writes it when startup fails and removes it
- * once it listens; clients read it before spawning, so a persistent failure
- * (a runtime dir on a filesystem that cannot bind sockets, say) backs off
- * across every caller instead of spawning, and logging, one daemon per dial.
+ * once it listens; a client writes it when the daemon it launched never
+ * answered, since a daemon that hangs cannot report itself. Clients read it
+ * before spawning, so a persistent failure (a runtime dir on a filesystem that
+ * cannot bind sockets, say) backs off across every caller instead of spawning,
+ * and logging, one daemon per dial.
  */
 import * as fs from "node:fs/promises";
 import { errorMessage, isEnoent, isRecord } from "@oh-my-pi/pi-utils";
@@ -73,9 +75,9 @@ export async function readStartFailure(): Promise<DaemonStartFailure | undefined
 }
 
 /**
- * Record a failed start (the caller holds the daemon lock). Repeats of the
- * same failure keep the first timestamp and count up; any other failure
- * starts a new record.
+ * Record a failed start: called by the daemon holding the lock, or by the
+ * client whose launched daemon stayed silent. Repeats of the same failure keep
+ * the first timestamp and count up; any other failure starts a new record.
  */
 export async function recordStartFailure(error: unknown): Promise<DaemonStartFailure> {
 	const now = Date.now();

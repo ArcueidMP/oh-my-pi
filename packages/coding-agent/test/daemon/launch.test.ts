@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import { processStartTime } from "../../src/daemon/children";
-import { claimDaemonLaunch, liveHandover } from "../../src/daemon/launch";
+import { claimDaemonLaunch, liveHandover, noteLaunchedDaemon } from "../../src/daemon/launch";
 import { daemonHandoverPath, daemonLaunchClaimPath } from "../../src/daemon/paths";
 import { IsolatedDaemon } from "../fixtures/daemon-harness";
 
@@ -37,6 +37,32 @@ describe("claimDaemonLaunch", () => {
 		const results = await Promise.all(Array.from({ length: 8 }, () => claimDaemonLaunch(60_000)));
 		expect(results.filter(Boolean)).toHaveLength(1);
 		expect(await claimDaemonLaunch(60_000)).toBe(false);
+	});
+});
+
+describe("claimDaemonLaunch with a launched daemon", () => {
+	async function ageClaim(ms: number): Promise<void> {
+		const past = new Date(Date.now() - ms);
+		await fs.utimes(daemonLaunchClaimPath(), past, past);
+	}
+
+	it("holds past the base time while the daemon is alive, but not past its start window", async () => {
+		expect(await claimDaemonLaunch(1_000, 60_000)).toBe(true);
+		await noteLaunchedDaemon(process.pid);
+		await ageClaim(30_000);
+		expect(await claimDaemonLaunch(1_000, 60_000)).toBe(false);
+		await ageClaim(120_000);
+		expect(await claimDaemonLaunch(1_000, 60_000)).toBe(true);
+	});
+
+	it("frees the claim after the base time once the daemon exited", async () => {
+		const child = Bun.spawn([process.execPath, "-e", "await Bun.stdin.text()"], { stdin: "pipe" });
+		expect(await claimDaemonLaunch(1_000, 60_000)).toBe(true);
+		await noteLaunchedDaemon(child.pid);
+		child.stdin.end();
+		await child.exited;
+		await ageClaim(5_000);
+		expect(await claimDaemonLaunch(1_000, 60_000)).toBe(true);
 	});
 });
 
