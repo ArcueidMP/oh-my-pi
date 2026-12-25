@@ -1819,7 +1819,7 @@ fn parse_object_id(hex: &str, op: &'static str) -> Result<gix::hash::ObjectId> {
 	gix::hash::ObjectId::from_hex(hex.trim().as_bytes()).map_err(|err| Error::backend(op, err))
 }
 
-fn resolve_tree(repo: &gix::Repository, spec: &str) -> Result<gix::hash::ObjectId> {
+pub(super) fn resolve_tree(repo: &gix::Repository, spec: &str) -> Result<gix::hash::ObjectId> {
 	let id = repo
 		.rev_parse_single(spec)
 		.map_err(|_| Error::ObjectNotFound { spec: spec.to_owned() })?;

@@ -265,6 +265,7 @@ export async function persistNestedPatches(
 interface IsolationPatchArtifacts {
 	patchPath: string;
 	hasRootChanges: boolean;
+	rootPatchConflicted?: boolean;
 	nestedPatches: NestedRepoPatch[];
 	nestedPatchPaths: string[];
 }
@@ -283,11 +284,10 @@ interface IsolationPatchCapture {
  * down. Throws when any write fails so nothing captured is ever the only copy.
  */
 async function writeIsolationPatch(
-	changes: RunChanges,
+	delta: DeltaPatchResult,
 	artifactsDir: string,
 	agentId: string,
 ): Promise<IsolationPatchCapture> {
-	const delta = await changes.delta();
 	const patchPath = path.join(artifactsDir, `${agentId}.patch`);
 	await Bun.write(patchPath, delta.rootPatch);
 	const nestedPatchPaths = await persistNestedPatches(artifactsDir, agentId, delta.nestedPatches);
@@ -295,6 +295,7 @@ async function writeIsolationPatch(
 		artifacts: {
 			patchPath,
 			hasRootChanges: delta.rootPatch.trim().length > 0,
+			...(delta.rootPatchConflicted && { rootPatchConflicted: true }),
 			nestedPatches: delta.nestedPatches,
 			nestedPatchPaths,
 		},
@@ -543,7 +544,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 			try {
 				let capture: IsolationPatchCapture;
 				try {
-					capture = await writeIsolationPatch(changes, opts.artifactsDir, opts.agentId);
+					capture = await writeIsolationPatch(await changes.delta(), opts.artifactsDir, opts.agentId);
 				} catch (captureErr) {
 					retainWorkspace = true;
 					const retained = await workspace.retain();
@@ -563,7 +564,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 				});
 				// Nothing changed since the run-end capture the caller already
 				// merged or applied: a branch now would only duplicate that work.
-				if (capture.fingerprint === handedOff) return;
+				if (capture.fingerprint === handedOff || capture.delta.rootPatchConflicted) return;
 				const commitResult = await commitToBranch(
 					workspace.dir,
 					await changes.baseline(),
@@ -647,6 +648,13 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					opts.buildCommitMessage?.(),
 					await runChanges.delta(),
 				);
+				// A conflict leaves no task branch. Preserve the exact patch
+				// that failed to merge before releasing the isolated checkout.
+				if (commitResult?.rootPatchConflicted) {
+					const capture = await writeIsolationPatch(commitResult, opts.artifactsDir, opts.agentId);
+					handedOff = capture.fingerprint;
+					return rememberAgentArtifacts({ ...result, ...capture.artifacts });
+				}
 			} catch (mergeErr) {
 				// Agent succeeded but the branch commit failed. `commitToBranch`
 				// is not atomic: the clean-baseline path fetches the agent's
@@ -665,7 +673,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 					: undefined;
 				const msg = mergeErr instanceof Error ? mergeErr.message : String(mergeErr);
 				try {
-					const capture = await writeIsolationPatch(runChanges, opts.artifactsDir, opts.agentId);
+					const capture = await writeIsolationPatch(await runChanges.delta(), opts.artifactsDir, opts.agentId);
 					return rememberAgentArtifacts({
 						...result,
 						...capture.artifacts,
@@ -722,7 +730,7 @@ export async function runIsolatedSubprocess(opts: IsolatedRunOptions): Promise<S
 		}
 		if (result.exitCode === 0) {
 			try {
-				const capture = await writeIsolationPatch(runChanges, opts.artifactsDir, opts.agentId);
+				const capture = await writeIsolationPatch(await runChanges.delta(), opts.artifactsDir, opts.agentId);
 				handedOff = capture.fingerprint;
 				return rememberAgentArtifacts({ ...result, ...capture.artifacts });
 			} catch (patchErr) {
@@ -826,7 +834,8 @@ export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise
 	const { result, repoRoot, mergeMode } = opts;
 	const repo = vcs.requireGit(repoRoot);
 	try {
-		if (mergeMode === "branch") {
+		// A fork conflict is handed back as a manual patch in either mode.
+		if (mergeMode === "branch" && !result.rootPatchConflicted) {
 			if (!result.branchName && result.exitCode === 0 && !result.aborted && result.error) {
 				return {
 					summary: renderIsolationSummary({
@@ -893,7 +902,7 @@ export async function mergeIsolatedChanges(opts: IsolationMergeOptions): Promise
 		if (!succeeded) {
 			changesApplied = true;
 			hadAnyChanges = false;
-		} else if (!result.patchPath) {
+		} else if (!result.patchPath || result.rootPatchConflicted) {
 			changesApplied = false;
 			hadAnyChanges = false;
 		} else {

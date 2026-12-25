@@ -1198,6 +1198,34 @@ impl VcsGitRepo {
 		blocking("vcs.mergeBase", self.inner.clone(), signal, move |r| r.merge_base(&a, &b))
 	}
 
+	/// The last rewrite of base on the way to tip, if the HEAD reflog proves it.
+	#[napi]
+	pub fn head_rewrite_tip(
+		&self,
+		base: String,
+		tip: String,
+		signal: Option<Unknown>,
+	) -> Promise<Option<String>> {
+		blocking("vcs.headRewriteTip", self.inner.clone(), signal, move |r| {
+			r.head_rewrite_tip(&base, &tip)
+		})
+	}
+
+	/// Merge three tree-ish revisions in the object database. No tree on
+	/// conflict.
+	#[napi]
+	pub fn merge_trees(
+		&self,
+		base: String,
+		ours: String,
+		theirs: String,
+		signal: Option<Unknown>,
+	) -> Promise<Option<String>> {
+		blocking("vcs.mergeTrees", self.inner.clone(), signal, move |r| {
+			r.merge_trees(&base, &ours, &theirs)
+		})
+	}
+
 	/// Commits touching a file.
 	#[napi]
 	pub fn rev_list_touching(

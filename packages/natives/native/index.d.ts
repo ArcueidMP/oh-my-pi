@@ -1362,6 +1362,13 @@ export declare class VcsGitRepo {
   revListRange(base: string, head: string, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Best common ancestor of two revisions. */
   mergeBase(a: string, b: string, signal?: unknown | undefined | null): Promise<string | undefined | null>
+  /** The last rewrite of base on the way to tip, if the HEAD reflog proves it. */
+  headRewriteTip(base: string, tip: string, signal?: unknown | undefined | null): Promise<string | undefined | null>
+  /**
+   * Merge three tree-ish revisions in the object database. No tree on
+   * conflict.
+   */
+  mergeTrees(base: string, ours: string, theirs: string, signal?: unknown | undefined | null): Promise<string | undefined | null>
   /** Commits touching a file. */
   revListTouching(rev: string, file: string, limit: number, signal?: unknown | undefined | null): Promise<Array<string>>
   /** Commit details. */

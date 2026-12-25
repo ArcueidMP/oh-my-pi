@@ -365,6 +365,8 @@ export interface SingleResult {
 	 * summaries do not claim the root patch captured anything.
 	 */
 	hasRootChanges?: boolean;
+	/** The fork-relative patch is for manual recovery only. */
+	rootPatchConflicted?: boolean;
 	/** Branch name for isolated branch-mode output */
 	branchName?: string;
 	/**
@@ -420,6 +422,8 @@ export interface TaskToolDetails {
 export interface NestedRepoPatch {
 	relativePath: string;
 	patch: string;
+	/** The fork-relative patch conflicted with the nested checkout's baseline. */
+	conflicted?: boolean;
 }
 
 /** Severity level of a review finding. */

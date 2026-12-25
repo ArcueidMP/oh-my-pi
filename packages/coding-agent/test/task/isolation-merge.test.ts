@@ -1,19 +1,19 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
-import { mergeIsolatedChanges } from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
-import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import * as executor from "@oh-my-pi/pi-coding-agent/task/executor";
 import {
-	captureDeltaPatch,
-	captureIsolationBaseline,
-	cleanupIsolation,
-	ensureIsolation,
-	parseIsolationBackend,
-} from "@oh-my-pi/pi-coding-agent/task/worktree";
+	applyEligibleNestedPatches,
+	mergeIsolatedChanges,
+	nativeWorkspace,
+	runIsolatedSubprocess,
+} from "@oh-my-pi/pi-coding-agent/task/isolation-runner";
+import type { SingleResult } from "@oh-my-pi/pi-coding-agent/task/task-details";
+import { parseIsolationBackend } from "@oh-my-pi/pi-coding-agent/task/worktree";
 import { removeWithRetries, setWorktreesDir } from "@oh-my-pi/pi-utils";
 import { $ } from "bun";
-import { taskResult } from "../helpers/Ucodingagen10";
+import { executorOptions, taskResult } from "../helpers/Ucodingagen10";
 
 const tempDirs: string[] = [];
 
@@ -92,7 +92,7 @@ describe("mergeIsolatedChanges patch mode", () => {
 
 // The delta was the diff from the baseline to whatever tree the task ended on, so a task that
 // moved to a commit without the baseline handed back a patch undoing the user's commits.
-describe("mergeIsolatedChanges patch mode after the task's HEAD leaves the baseline commit", () => {
+describe("mergeIsolatedChanges after the task's HEAD leaves the baseline commit", () => {
 	/** File contents by path; `undefined` for a file that must not exist. */
 	type Files = Record<string, string | undefined>;
 	const OLDER = "older";
@@ -144,18 +144,27 @@ describe("mergeIsolatedChanges patch mode after the task's HEAD leaves the basel
 	}
 
 	/** Runs `task` in a real isolation of the parent and merges what it leaves behind back. */
-	async function runTask(task: (dir: string) => Promise<unknown>) {
-		const isolation = await ensureIsolation(repo, "Task", parseIsolationBackend("rcopy"));
-		try {
-			const baseline = await captureIsolationBaseline(isolation.mergedDir, repo);
-			await task(isolation.mergedDir);
-			const patchPath = path.join(base, "task.patch");
-			await Bun.write(patchPath, (await captureDeltaPatch(isolation.mergedDir, baseline)).rootPatch);
-			const result = taskResult("Task", "task", { patchPath });
-			return await mergeIsolatedChanges({ result, repoRoot: repo, mergeMode: "patch" });
-		} finally {
-			await cleanupIsolation(isolation);
-		}
+	async function runTask(task: (dir: string) => Promise<unknown>, mergeMode: "patch" | "branch" = "patch") {
+		const succeeded = taskResult("Task");
+		vi.spyOn(executor, "runSubprocess").mockImplementation(async ({ worktree }) => {
+			if (!worktree || worktree === repo) throw new Error("Missing isolated checkout");
+			await task(worktree);
+			return succeeded;
+		});
+		const result = await runIsolatedSubprocess({
+			baseOptions: executorOptions("Task", { cwd: repo, keepAlive: false }),
+			context: { repoRoot: repo },
+			openWorkspace: nativeWorkspace(parseIsolationBackend("rcopy")),
+			agentId: "Task",
+			mergeMode,
+			artifactsDir: path.join(base, "artifacts"),
+			buildFailureResult: error => ({ ...succeeded, exitCode: 1, error: String(error) }),
+		});
+		expect(result.exitCode).toBe(0);
+		expect(result.error).toBeUndefined();
+		const outcome = await mergeIsolatedChanges({ result, repoRoot: repo, mergeMode });
+		const nestedSummary = await applyEligibleNestedPatches({ result, repoRoot: repo, mergeMode, ...outcome });
+		return { ...outcome, patchPath: result.patchPath, nestedSummary, nestedPatchPaths: result.nestedPatchPaths };
 	}
 
 	beforeAll(async () => {
@@ -187,6 +196,7 @@ describe("mergeIsolatedChanges patch mode after the task's HEAD leaves the basel
 	});
 
 	afterEach(() => {
+		vi.restoreAllMocks();
 		setWorktreesDir(undefined);
 		if (savedEnv !== undefined) process.env.OMP_WORKTREE_DIR = savedEnv;
 	});
@@ -250,6 +260,251 @@ describe("mergeIsolatedChanges patch mode after the task's HEAD leaves the basel
 
 		expect(outcome).toMatchObject({ changesApplied: true, hadAnyChanges: false });
 		expect(await parentFiles()).toEqual(USER_STATE);
+	});
+
+	it.each(["patch", "branch"] as const)(
+		"lands only the task's edit after a reset and a partial cherry-pick in %s mode",
+		async mode => {
+			await write(repo, { "added.txt": "unsaved edits on the picked file\n" });
+			const before = await parentFiles();
+			const outcome = await runTask(async dir => {
+				const picked = (await git(dir, ["rev-parse", "HEAD"])).trim();
+				await git(dir, ["reset", "-q", "--hard", OLDER]);
+				await git(dir, ["cherry-pick", picked]);
+				await commit(dir, { "other.txt": "agent\n" });
+			}, mode);
+
+			expect(outcome).toMatchObject({ changesApplied: true, hadAnyChanges: true });
+			expect(await parentFiles()).toEqual({ ...before, "other.txt": "agent\n" });
+		},
+	);
+
+	it("keeps intermediate task commits even when their paths vanish from the final delta", async () => {
+		const head = (await git(repo, ["rev-parse", "HEAD"])).trim();
+		const outcome = await runTask(async dir => {
+			await git(dir, ["reset", "-q", "--hard", OLDER]);
+			await commit(dir, { "temporary.txt": "in progress\n" });
+			await git(dir, ["rm", "-q", "temporary.txt"]);
+			await git(dir, ["commit", "-qm", "remove temporary file"]);
+			await commit(dir, { "other.txt": "agent\n" });
+		}, "branch");
+		expect(outcome.changesApplied).toBe(true);
+		const history = await git(repo, ["log", "--reverse", "--format=%s", `${head}..HEAD`]);
+		expect(history.trim().split("\n")).toEqual(["temporary.txt", "remove temporary file", "other.txt"]);
+		expect(await parentFiles()).toEqual({ ...USER_STATE, "other.txt": "agent\n" });
+	});
+
+	it.each(["patch", "branch"] as const)(
+		"keeps insertions into a file restored by a no-commit pick in %s mode",
+		async mode => {
+			if (mode === "branch") {
+				// A clean checkout would normally fetch and cherry-pick the task's raw commits.
+				await git(repo, ["restore", "--", "wip.txt"]);
+				await fs.rm(path.join(repo, "untracked.txt"));
+			}
+			const before = await parentFiles();
+			const outcome = await runTask(async dir => {
+				const picked = (await git(dir, ["rev-parse", "HEAD"])).trim();
+				await git(dir, ["reset", "-q", "--hard", "HEAD^"]);
+				await git(dir, ["cherry-pick", "--no-commit", picked]);
+				await commit(dir, { "added.txt": "added\nagent\n" });
+			}, mode);
+			expect(outcome.changesApplied).toBe(true);
+			expect(await parentFiles()).toEqual({ ...before, "added.txt": "added\nagent\n" });
+		},
+	);
+
+	it("refuses an independent creation that replaces text in a file added by the user", async () => {
+		const outcome = await runTask(async dir => {
+			await git(dir, ["reset", "-q", "--hard", "HEAD^"]);
+			await commit(dir, { "added.txt": "replacement\n" });
+		});
+		expect(outcome.changesApplied).toBe(false);
+		expect(await parentFiles()).toEqual(USER_STATE);
+	});
+
+	it("does not replay a picked insertion twice when the task appends to a tracked file", async () => {
+		await git(repo, ["restore", "--", "wip.txt"]);
+		await fs.rm(path.join(repo, "untracked.txt"));
+		await commit(repo, { "other.txt": "other\nuser\n" });
+		const outcome = await runTask(async dir => {
+			const picked = (await git(dir, ["rev-parse", "HEAD"])).trim();
+			await git(dir, ["reset", "-q", "--hard", "HEAD^"]);
+			await git(dir, ["cherry-pick", "--no-commit", picked]);
+			await commit(dir, { "other.txt": "other\nuser\nagent\n" });
+		}, "branch");
+		expect(outcome.changesApplied).toBe(true);
+		expect(await Bun.file(path.join(repo, "other.txt")).text()).toBe("other\nuser\nagent\n");
+	});
+
+	it("does not replay an uncommitted insertion retained across a soft reset", async () => {
+		await write(repo, { "added.txt": "added\nunsaved\n" });
+		const outcome = await runTask(async dir => {
+			await git(dir, ["reset", "-q", "--soft", "HEAD^"]);
+			await commit(dir, { "added.txt": "added\nunsaved\nagent\n" });
+		});
+		expect(outcome.changesApplied).toBe(true);
+		expect(await parentFiles()).toEqual({ ...USER_STATE, "added.txt": "added\nunsaved\nagent\n" });
+	});
+
+	it("refuses competing insertions at the same position even when a patch would apply by context", async () => {
+		const start = USER_STATE["shared.txt"]!;
+		await commit(repo, { "shared.txt": `${start}parent\n` });
+		const outcome = await runTask(async dir => {
+			await git(dir, ["reset", "-q", "--hard", "HEAD^"]);
+			await write(dir, { "shared.txt": `${lines({ 2: USER_EDIT, 4: "task" })}agent\n` });
+		});
+		expect(outcome.changesApplied).toBe(false);
+		expect(await Bun.file(path.join(repo, "shared.txt")).text()).toBe(`${start}parent\n`);
+		expect(await Bun.file(outcome.patchPath!).text()).toContain("+agent");
+	});
+
+	it("merges a new line from an older checkout without restoring a line the user deleted", async () => {
+		const start = USER_STATE["shared.txt"]!;
+		const shortened = start.replace("line 4\n", "");
+		await commit(repo, { "shared.txt": shortened });
+		const outcome = await runTask(async dir => {
+			await git(dir, ["reset", "-q", "--hard", "HEAD^"]);
+			await write(dir, { "shared.txt": `${start}agent\n` });
+		});
+		expect(outcome.changesApplied).toBe(true);
+		expect(await Bun.file(path.join(repo, "shared.txt")).text()).toBe(`${shortened}agent\n`);
+	});
+
+	it("keeps a direct amendment when an unrelated cherry-pick follows it", async () => {
+		await git(repo, ["switch", "-qc", "followup"]);
+		await commit(repo, { "other.txt": "followup\n" });
+		const picked = (await git(repo, ["rev-parse", "HEAD"])).trim();
+		await git(repo, ["switch", "-q", "main"]);
+		const outcome = await runTask(async dir => {
+			await write(dir, { "added.txt": "amended\n" });
+			await git(dir, ["add", "added.txt"]);
+			await git(dir, ["commit", "-q", "--amend", "--no-edit"]);
+			await git(dir, ["cherry-pick", picked]);
+		});
+		expect(outcome.changesApplied).toBe(true);
+		expect(await parentFiles()).toEqual({ ...USER_STATE, "added.txt": "amended\n", "other.txt": "followup\n" });
+	});
+
+	async function editEarlierCommit(dir: string) {
+		await git(dir, [
+			"-c",
+			"sequence.editor=sed -i.bak '1s/^pick /edit /'",
+			"rebase",
+			"-i",
+			"--force-rebase",
+			"HEAD~2",
+		]);
+		await write(dir, { "added.txt": "amended\n" });
+		await git(dir, ["commit", "-qa", "--amend", "--no-edit"]);
+	}
+
+	it("lands a completed interactive rebase without undoing and restoring later parent commits", async () => {
+		await commit(repo, { "wip.txt": "later\n", "untracked.txt": "later\n" });
+		const before = await parentFiles();
+		const head = (await git(repo, ["rev-parse", "HEAD"])).trim();
+		const outcome = await runTask(async dir => {
+			await editEarlierCommit(dir);
+			await git(dir, ["rebase", "--continue"]);
+			await commit(dir, { "other.txt": "draft\n" });
+			await write(dir, { "other.txt": "followup\n" });
+			await git(dir, ["commit", "-qa", "--amend", "--no-edit"]);
+		}, "branch");
+		expect(outcome.changesApplied).toBe(true);
+		expect(await parentFiles()).toEqual({ ...before, "added.txt": "amended\n", "other.txt": "followup\n" });
+		const changes = await git(repo, ["log", "--reverse", "--format=%x00", "--name-only", `${head}..HEAD`]);
+		expect(
+			changes
+				.split("\0")
+				.slice(1)
+				.map(files => files.trim()),
+		).toEqual(["added.txt", "other.txt"]);
+	});
+
+	it("preserves later commits while an interactive rebase is paused at an edit", async () => {
+		await commit(repo, { "wip.txt": "later\n", "untracked.txt": "later\n" });
+		const before = await parentFiles();
+		const outcome = await runTask(editEarlierCommit);
+		expect(outcome.changesApplied).toBe(false);
+		expect(await parentFiles()).toEqual(before);
+	});
+
+	it.each(["patch", "branch"] as const)(
+		"keeps a conflicting edit after a hard reset as a patch in %s mode",
+		async mode => {
+			await commit(repo, { "other.txt": "user\n" });
+			const before = await parentFiles();
+			const head = await git(repo, ["rev-parse", "HEAD"]);
+			const outcome = await runTask(async dir => {
+				await git(dir, ["reset", "-q", "--hard", "HEAD^"]);
+				await write(dir, { "other.txt": "agent\n" });
+			}, mode);
+
+			expect(await parentFiles()).toEqual(before);
+			expect(await git(repo, ["rev-parse", "HEAD"])).toBe(head);
+			expect(outcome.changesApplied).toBe(false);
+			const patch = await Bun.file(outcome.patchPath!).text();
+			expect(patch).toContain("-other\n+agent");
+			expect(patch).not.toContain("wip.txt");
+		},
+	);
+
+	it("refuses a conflicting edit even when the task picked the user's other changes", async () => {
+		const outcome = await runTask(async dir => {
+			const picked = (await git(dir, ["rev-parse", "HEAD"])).trim();
+			await git(dir, ["switch", "-qc", "work", OLDER]);
+			await git(dir, ["cherry-pick", picked]);
+			await commit(dir, { "shared.txt": lines({ 2: "agent" }) });
+		});
+
+		expect(outcome.changesApplied).toBe(false);
+		expect(await parentFiles()).toEqual(USER_STATE);
+	});
+
+	it("does not mistake an amend made after a reset for a rewrite of the starting commit", async () => {
+		await commit(repo, { "other.txt": "user\n" });
+		const before = await parentFiles();
+		const outcome = await runTask(async dir => {
+			await git(dir, ["reset", "-q", "--hard", "HEAD^"]);
+			await write(dir, { "other.txt": "agent\n" });
+			await git(dir, ["commit", "-qa", "--amend", "--no-edit"]);
+		});
+
+		expect(outcome.changesApplied).toBe(false);
+		expect(await parentFiles()).toEqual(before);
+	});
+
+	it("preserves the parent's changes when the reflog cannot establish how HEAD moved", async () => {
+		await commit(repo, { "other.txt": "user\n" });
+		const before = await parentFiles();
+		const outcome = await runTask(async dir => {
+			await git(dir, ["reset", "-q", "--hard", "HEAD^"]);
+			await commit(dir, { "other.txt": "agent\n" });
+			await git(dir, ["reflog", "expire", "--expire=all", "HEAD"]);
+		});
+		expect(outcome.changesApplied).toBe(false);
+		expect(await parentFiles()).toEqual(before);
+	});
+
+	it("leaves a nested conflict as a patch even if stashing the user's changes would let it apply", async () => {
+		const sub = path.join(repo, "sub");
+		await fs.mkdir(sub);
+		await git(sub, ["init", "-q", "-b", "main"]);
+		await commit(sub, { file: "base\n" });
+		await commit(sub, { keep: "keep\n" });
+		await write(sub, { file: "unsaved\n" });
+		const head = await git(sub, ["rev-parse", "HEAD"]);
+		const outcome = await runTask(async dir => {
+			const nested = path.join(dir, "sub");
+			await git(nested, ["reset", "-q", "--hard", "HEAD^"]);
+			await write(nested, { file: "agent\n" });
+		});
+		expect(await git(sub, ["rev-parse", "HEAD"])).toBe(head);
+		expect(await Bun.file(path.join(sub, "file")).text()).toBe("unsaved\n");
+		const patch = outcome.nestedPatchPaths?.[0];
+		if (!patch) throw new Error("Missing nested recovery patch");
+		expect(outcome.nestedSummary).toContain(patch);
+		expect(await Bun.file(patch).text()).toContain("-base\n+agent");
 	});
 
 	it.each<{ kind: string; files: Record<string, string> }>([

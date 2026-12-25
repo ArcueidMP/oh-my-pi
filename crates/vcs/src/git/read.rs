@@ -105,6 +105,67 @@ impl GitRepo {
 		}
 	}
 
+	/// The rewritten tip of `base` before any subsequent ordinary commits.
+	/// A reset or checkout breaks the chain even if the branch name did
+	/// not change. Missing or incomplete logs cannot establish a rewrite.
+	pub fn head_rewrite_tip(&self, base: &str, tip: &str) -> Result<Option<String>> {
+		if self.is_reftable() || base == tip {
+			return Ok(None);
+		}
+		let (Ok(base), Ok(mut current)) =
+			(gix::ObjectId::from_hex(base.as_bytes()), gix::ObjectId::from_hex(tip.as_bytes()))
+		else {
+			return Ok(None);
+		};
+		let repo = self.gix()?;
+		let head = repo
+			.head()
+			.map_err(|err| Error::backend("git reflog", err))?;
+		let mut log = head.log_iter();
+		let Ok(Some(entries)) = log.rev() else {
+			return Ok(None);
+		};
+		let mut amended = None;
+		let mut rebase_tip = None;
+		let mut replayed = false;
+		// A nested repository may have brought years of reflog entries with it.
+		for entry in entries.take(256) {
+			let Ok(entry) = entry else { return Ok(None) };
+			if entry.new_oid != current {
+				return Ok(None);
+			}
+			let message: &[u8] = &entry.message;
+			match message.split(|b| *b == b':').next().unwrap_or_default() {
+				b"commit (amend)" => {
+					amended.get_or_insert(current);
+				},
+				// Only consecutive amendments describe the same commit. Keep
+				// amendments of later task commits in their own history.
+				b"commit" | b"cherry-pick" => amended = None,
+				// At an interactive edit stop the later commits have not
+				// been replayed yet. Their absence is not a task deletion.
+				b"rebase (start)" if replayed && self.operation_kind()? != Some("rebase") => {
+					replayed = false;
+				},
+				b"rebase (pick)" | b"rebase (squash)" | b"rebase (fixup)" | b"rebase (reword)"
+				| b"rebase (edit)" | b"rebase (continue)" => {
+					rebase_tip.get_or_insert_with(|| amended.unwrap_or(current));
+					replayed = true;
+				},
+				b"rebase (finish)" => {},
+				_ => return Ok(None),
+			}
+			if entry.previous_oid == base {
+				return Ok(rebase_tip
+					.or(amended)
+					.filter(|_| !replayed)
+					.map(|id| id.to_string()));
+			}
+			current = entry.previous_oid;
+		}
+		Ok(None)
+	}
+
 	/// Abbreviate the object `rev` names to its shortest unambiguous id
 	/// (honoring `core.abbrev`), as `git rev-parse --short` does.
 	pub fn short_id(&self, rev: &str) -> Result<String> {

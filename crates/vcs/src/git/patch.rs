@@ -26,7 +26,7 @@ use gix::{
 use super::{
 	GitRepo,
 	filter::WorktreeFilter,
-	mutate::update_reference,
+	mutate::{resolve_tree, update_reference},
 	open::{load_index_at, load_index_or_head, lock_index, status_with_index, write_index_to_lock},
 };
 use crate::{
@@ -361,6 +361,20 @@ impl GitRepo {
 			reverse:    false,
 			three_way:  false,
 		})
+	}
+
+	/// Three-way merge of tree-ish revisions, writing only to the object
+	/// database. A conflict returns no tree and leaves HEAD, the index and
+	/// the checkout untouched.
+	pub fn merge_trees(&self, base: &str, ours: &str, theirs: &str) -> Result<Option<String>> {
+		let repo = self.gix_objects()?;
+		let merged = merge_tree_ids(
+			&repo,
+			resolve_tree(&repo, base)?,
+			resolve_tree(&repo, ours)?,
+			resolve_tree(&repo, theirs)?,
+		)?;
+		Ok(merged.map(|id| id.to_string()))
 	}
 
 	/// Cherry-pick one commit with a fail-clean three-way tree merge.
@@ -1727,6 +1741,17 @@ fn merge_tree_maps(
 	ours: gix::ObjectId,
 	theirs: gix::ObjectId,
 ) -> Result<Option<BTreeMap<String, FileEntry>>> {
+	merge_tree_ids(repo, base, ours, theirs)?
+		.map(|id| tree_map(repo, id))
+		.transpose()
+}
+
+fn merge_tree_ids(
+	repo: &gix::Repository,
+	base: gix::ObjectId,
+	ours: gix::ObjectId,
+	theirs: gix::ObjectId,
+) -> Result<Option<gix::ObjectId>> {
 	let options = repo
 		.tree_merge_options()
 		.map_err(|err| Error::backend("git merge options", err))?;
@@ -1746,7 +1771,7 @@ fn merge_tree_maps(
 		.write()
 		.map_err(|err| Error::backend("git merge write tree", err))?
 		.detach();
-	Ok(Some(tree_map(repo, tree)?))
+	Ok(Some(tree))
 }
 fn drop_stash(
 	repo: &GitRepo,
@@ -3307,6 +3332,37 @@ mod tests {
 			fs::read(temp.path().join(".git/index")).expect("real index after"),
 			real_index_before
 		);
+	}
+
+	#[test]
+	fn merging_snapshots_never_checks_out_a_result_or_a_conflict() {
+		let temp = init(&[("doc", b"one\ntwo\nthree\n")]);
+		let dir = temp.path();
+		let snapshot = |text: &str| {
+			fs::write(dir.join("doc"), text).expect("write snapshot");
+			git(dir, &["add", "doc"]);
+			git(dir, &["write-tree"]).trim().to_owned()
+		};
+		let ours = snapshot("ONE\ntwo\nthree\n");
+		let theirs = snapshot("one\ntwo\nTHREE\n");
+		let conflicting = snapshot("different\ntwo\nthree\n");
+		fs::write(dir.join("doc"), "unstaged\n").expect("unstaged work");
+		let before = git(dir, &["rev-parse", "HEAD"]);
+		let repository = repo(dir);
+		let merged = repository
+			.merge_trees("HEAD", &ours, &theirs)
+			.expect("merge")
+			.expect("independent edits");
+		assert_eq!(git(dir, &["show", &format!("{merged}:doc")]), "ONE\ntwo\nTHREE\n");
+		assert_eq!(
+			repository
+				.merge_trees("HEAD", &ours, &conflicting)
+				.expect("merge"),
+			None
+		);
+		assert_eq!(git(dir, &["rev-parse", "HEAD"]), before);
+		assert_eq!(git(dir, &["write-tree"]).trim(), conflicting);
+		assert_eq!(fs::read(dir.join("doc")).expect("worktree"), b"unstaged\n");
 	}
 
 	#[test]

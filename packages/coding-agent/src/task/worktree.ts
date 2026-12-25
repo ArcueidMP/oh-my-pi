@@ -9,7 +9,7 @@ import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { errorMessage, formatBytes, getWorktreeDir, isEnoent, isEnotdir, logger, Snowflake } from "@oh-my-pi/pi-utils";
 import type { SettingValueOf } from "../config/registry";
 
-import { patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
+import { parseGitDiffSectionPaths, patchSectionPaths, splitPatchSections } from "../utils/git-diff-paths";
 import { parseGitBool } from "../utils/git-config";
 import { withRepoLock } from "../utils/repo-lock";
 import { needsNativeTeardown, writeIsolationOwner, writeRetainedBackend } from "./isolation-ownership";
@@ -38,8 +38,6 @@ async function diffTreeOrEmpty(repo: VcsGitRepo, base: string, head: string): Pr
 export interface RepoBaseline {
 	repoRoot: string;
 	headCommit: string;
-	/** Where HEAD stood ({@link headPlace}); unset counts as moved. */
-	headPlace?: string;
 	staged: string;
 	unstaged: string;
 	untracked: string[];
@@ -255,16 +253,6 @@ export async function headContains(dir: string, commit: string): Promise<boolean
 }
 
 /**
- * The branch HEAD is on and what the last `checkout` or `switch` left
- * (`@{-1}`). Another checkout changes it; a commit, amend, rebase or reset does
- * not.
- */
-async function headPlace(repo: VcsGitRepo): Promise<string> {
-	const [branch, left] = await Promise.all([repo.currentBranch(), repo.resolveRef("@{-1}")]);
-	return `${branch ?? ""} ${left ?? ""}`;
-}
-
-/**
  * Capture a repo's pre-spawn baseline: head, staged and unstaged binary diffs,
  * and the untracked-file patch, keeping the buffered content under
  * `budgetBytes`. The two diffs are rendered natively under the remaining
@@ -310,7 +298,7 @@ async function captureRepoBaseline(repoRoot: string, budgetBytes: number): Promi
 		throw new IsolationBaselineTooLargeError(repoRoot, contentBytes, budgetBytes);
 	}
 	const untrackedPatch = await captureUntrackedPatch(repoRoot, untracked, repo);
-	return { repoRoot, headCommit, headPlace: await headPlace(repo), staged, unstaged, untracked, untrackedPatch };
+	return { repoRoot, headCommit, staged, unstaged, untracked, untrackedPatch };
 }
 
 interface SyntheticTreeOptions {
@@ -442,7 +430,25 @@ function patchSectionsByPath(patch: string): Map<string, string> {
 	return sections;
 }
 
-async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRepoDir = repoDir): Promise<string> {
+/** A divergent history needs either a three-way merge or a recorded rewrite of the starting commit. */
+type ReplayBase = { fork: string } | { rewrite: string };
+
+interface RepoDelta {
+	patch: string;
+	replay?: ReplayBase;
+	/** The patch is relative to the fork and is for manual recovery only. */
+	conflicted?: boolean;
+}
+
+/** A restored file can take insertions without replacing pre-existing text or its mode. */
+function insertsIntoExistingFile(edit: string, file: string): boolean {
+	const hunk = edit.indexOf("\n@@ ");
+	if (hunk < 0 || edit.includes("\n-", hunk) || edit.includes("\nold mode ")) return false;
+	const { oldPath, newPath } = parseGitDiffSectionPaths(edit);
+	return oldPath === file && newPath === file;
+}
+
+async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRepoDir = repoDir): Promise<RepoDelta> {
 	const repo = vcs.requireGit(repoDir);
 	const objectRepo = objectRepoDir === repoDir ? repo : vcs.requireGit(objectRepoDir);
 	const currentHead = (await repo.headSha()) ?? "";
@@ -455,11 +461,13 @@ async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRe
 	const committedPatch =
 		currentHead && currentHead !== rb.headCommit ? await diffTreeOrEmpty(repo, rb.headCommit, currentHead) : "";
 
-	const baselineTree = await writeSyntheticTree(objectRepoDir, rb.headCommit, [
-		rb.staged,
-		rb.unstaged,
-		vanished.size === 0 ? rb.untrackedPatch : omitPatchFiles(rb.untrackedPatch, vanished),
-	]);
+	const baselineTree = baselineHasWip(rb)
+		? await writeSyntheticTree(objectRepoDir, rb.headCommit, [
+				rb.staged,
+				rb.unstaged,
+				vanished.size === 0 ? rb.untrackedPatch : omitPatchFiles(rb.untrackedPatch, vanished),
+			])
+		: rb.headCommit;
 	const currentTree = await writeSyntheticTree(objectRepoDir, rb.headCommit, [
 		committedPatch,
 		currentStaged,
@@ -468,71 +476,82 @@ async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRe
 	]);
 
 	const patch = await diffTreeOrEmpty(objectRepo, baselineTree, currentTree);
-	if (!patch.trim() || !currentHead || (await headContains(repoDir, rb.headCommit))) return patch;
-	return deltaOffBaseline({ repo, currentHead, baseline: rb, baselineTree, currentTree, patch, objectRepoDir });
-}
-
-interface OffBaselineDelta {
-	/** The repository the task worked in. */
-	repo: VcsGitRepo;
-	currentHead: string;
-	baseline: RepoBaseline;
-	baselineTree: string;
-	currentTree: string;
-	/** `baselineTree..currentTree`. */
-	patch: string;
-	/** Checkout whose object store holds both trees. */
-	objectRepoDir: string;
-}
-
-/**
- * The task's changes when its HEAD no longer contains the baseline commit.
- *
- * A task that rewrote that commit (amend, squash, rebase) still builds on it, so
- * the diff from the baseline holds. One that left it (`git switch -c fix
- * <older>`, another branch, `git reset --hard <older>`) has a tree without it:
- * that diff also undoes the user's commits and uncommitted edits. Its changes
- * are those since the fork point, merged onto the baseline as a cherry-pick
- * would. If they conflict there, they are returned as the task made them, which
- * the merge-back refuses to apply.
- */
-async function deltaOffBaseline(delta: OffBaselineDelta): Promise<string> {
-	const { repo, currentHead, baseline, baselineTree, currentTree, patch, objectRepoDir } = delta;
-	const objectRepo = vcs.requireGit(objectRepoDir);
-	const { headCommit } = baseline;
+	const { headCommit } = rb;
+	if (!patch.trim() || !currentHead || !headCommit || currentHead === headCommit) return { patch };
 	const fork = await repo.mergeBase(headCommit, currentHead);
+	// Identical files do not prove ancestry: a task may have picked only
+	// some of the user's commits. Only a recorded rewrite can replace them.
+	if (fork === headCommit) return { patch };
+	const rewrite = await repo.headRewriteTip(headCommit, currentHead);
+	if (rewrite) return { patch, replay: { rewrite } };
+
 	// Rebuilt from a patch: a shallow parent may lack a fork commit the task fetched.
 	const forkTree = fork
 		? await writeSyntheticTree(objectRepoDir, headCommit, [await repo.diffTree(headCommit, fork, true)])
 		: EMPTY_TREE;
-	const forkPatch = await objectRepo.diffTree(forkTree, currentTree, true);
-	const offBaseline = new Set(patchTouchedFiles(patch));
-	const offFork = new Set(patchTouchedFiles(forkPatch));
+	const delta = await reconcileFork(objectRepo, { forkTree, headCommit, baselineTree, currentTree, patch });
+	return { ...delta, replay: { fork: fork ?? EMPTY_TREE } };
+}
 
-	// Whether the tree still has the baseline's commits shows in the files they
-	// changed: some match the baseline, or all are as they were at the fork. A mix
-	// is an amend that dropped a file or, after a checkout, a branch with only some
-	// of those commits. Without shared history a match means nothing.
-	const baselineFiles = await objectRepo.changedFiles({ base: forkTree, head: headCommit });
-	const kept = !!fork && baselineFiles.some(file => !offBaseline.has(file));
-	const dropped = baselineFiles.some(file => !offFork.has(file));
-	const switched = baseline.headPlace !== (await headPlace(repo));
-	if (kept && !(dropped && switched)) return patch;
+interface ForkSnapshot {
+	forkTree: string;
+	headCommit: string;
+	/** Starting checkout, including staged, unstaged and untracked edits. */
+	baselineTree: string;
+	currentTree: string;
+	/** The diff from baselineTree to currentTree. */
+	patch: string;
+}
 
-	// Files that match the baseline are the user's edits, carried along by the checkout.
-	const sections = splitPatchSections(filterPatchFiles(forkPatch, offBaseline));
-	const isBinary = (section: string): boolean => /^GIT binary patch$/m.test(section);
-	try {
-		// A 3-way apply overwrites a binary file whatever it holds; a plain one checks.
-		const withBinaries = await writeSyntheticTree(objectRepoDir, baselineTree, sections.filter(isBinary));
-		const text = sections.filter(section => !isBinary(section)).join("");
-		const merged = await writeSyntheticTree(objectRepoDir, withBinaries, [text], { threeWay: true });
-		return await objectRepo.diffTree(baselineTree, merged, true);
-	} catch (error) {
-		if (!vcs.isVcsError(error)) throw error;
-		// An amend that edits every file of the commit again conflicts with that commit.
-		return dropped || switched ? sections.join("") : patch;
+/**
+ * Merge a complete task snapshot onto the original checkout. Applying a
+ * fork-relative hunk directly can duplicate a picked line even if its
+ * surrounding context matches. Reconcile the trees before creating a patch.
+ */
+async function reconcileFork(repo: VcsGitRepo, snapshot: ForkSnapshot): Promise<RepoDelta> {
+	const { forkTree, headCommit, baselineTree, currentTree, patch } = snapshot;
+	const fromFork = await repo.diffTree(forkTree, currentTree, true);
+	if (!fromFork.trim()) return { patch: "" };
+
+	// A pick can restore a file from either the starting commit or the
+	// uncommitted checkout. Put those already-shared changes in the merge
+	// base, so the task side contributes only what it actually changed.
+	const edits = patchSectionsByPath(patch);
+	const changedFromHead =
+		baselineTree === headCommit
+			? undefined
+			: new Set(await repo.changedFiles({ base: headCommit, head: currentTree }));
+	const shared: string[] = [];
+	let startingChanges: Map<string, string> | undefined;
+	for (const section of splitPatchSections(fromFork)) {
+		const { oldPath, newPath } = parseGitDiffSectionPaths(section);
+		if (
+			![oldPath, newPath].some(file => file && edits.has(file) && (!changedFromHead || changedFromHead.has(file)))
+		) {
+			shared.push(section);
+			continue;
+		}
+		// A pick followed by insertions retains every starting line. Only
+		// promote an addition: a line deleted by the user may have returned
+		// in the old checkout and must not be reintroduced as a task edit.
+		if (!newPath || (oldPath && oldPath !== newPath)) continue;
+		const edit = edits.get(newPath);
+		if (!edit || !insertsIntoExistingFile(edit, newPath)) continue;
+		startingChanges ??= patchSectionsByPath(await repo.diffTree(forkTree, baselineTree, true));
+		const original = startingChanges.get(newPath);
+		if (!original) continue;
+		if ((!oldPath && !parseGitDiffSectionPaths(original).oldPath) || insertsIntoExistingFile(original, newPath)) {
+			shared.push(`${original}\n`);
+		}
 	}
+
+	const base = shared.length ? await writeSyntheticTree(repo.info().repoRoot, forkTree, [shared.join("")]) : forkTree;
+	const merged = await repo.mergeTrees(base, baselineTree, currentTree);
+	if (!merged) {
+		// A recovery patch must never be applied as a baseline-relative delta.
+		return { patch: base === forkTree ? fromFork : await repo.diffTree(base, currentTree, true), conflicted: true };
+	}
+	return { patch: await repo.diffTree(baselineTree, merged, true) };
 }
 
 function patchTouchedFiles(patch: string): string[] {
@@ -545,6 +564,9 @@ function patchTouchedFiles(patch: string): string[] {
 
 export interface DeltaPatchResult {
 	rootPatch: string;
+	rootPatchConflicted?: boolean;
+	/** How to replay task commits when the raw history no longer contains the starting commit. */
+	rootReplay?: ReplayBase;
 	nestedPatches: NestedRepoPatch[];
 }
 
@@ -576,7 +598,7 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 		if (!(await hasGitEntry(isolatedDir))) continue;
 		await vcs.copyGitObjects(isolatedDir, (await hasGitEntry(sourceDir)) ? sourceDir : sourceRoot);
 	}
-	const rootPatch = await captureRepoDeltaPatch(isolationDir, baseline.root, baseline.root.repoRoot);
+	const root = await captureRepoDeltaPatch(isolationDir, baseline.root, baseline.root.repoRoot);
 	const nestedPatches: NestedRepoPatch[] = [];
 
 	for (const { relativePath, baseline: nb } of baseline.nested) {
@@ -586,11 +608,16 @@ export async function captureDeltaPatch(isolationDir: string, baseline: Worktree
 		} catch {
 			continue;
 		}
-		const patch = await captureRepoDeltaPatch(nestedDir, nb, nb.repoRoot);
-		if (patch.trim()) nestedPatches.push({ relativePath, patch });
+		const { patch, conflicted } = await captureRepoDeltaPatch(nestedDir, nb, nb.repoRoot);
+		if (patch.trim()) nestedPatches.push({ relativePath, patch, ...(conflicted && { conflicted }) });
 	}
 
-	return { rootPatch, nestedPatches };
+	return {
+		rootPatch: root.patch,
+		...(root.conflicted && { rootPatchConflicted: true }),
+		...(root.replay && { rootReplay: root.replay }),
+		nestedPatches,
+	};
 }
 
 /**
@@ -620,6 +647,8 @@ export async function applyNestedPatches(
 	// Group patches by target repo to apply all at once and commit
 	const byRepo = new Map<string, NestedRepoPatch[]>();
 	for (const p of patches) {
+		if (p.conflicted)
+			throw new Error(`Changes conflict with the starting state of nested repository ${p.relativePath}`);
 		if (!p.patch.trim()) continue;
 		const group = byRepo.get(p.relativePath) ?? [];
 		group.push(p);
@@ -887,11 +916,8 @@ export async function cleanupIsolation(handle: IsolationHandle): Promise<void> {
 // Branch-mode isolation
 // ═══════════════════════════════════════════════════════════════════════════
 
-export interface CommitToBranchResult {
+export interface CommitToBranchResult extends DeltaPatchResult {
 	branchName?: string;
-	/** Root delta the branch was built from; lets callers detect whether a later capture changed anything. */
-	rootPatch: string;
-	nestedPatches: NestedRepoPatch[];
 	/**
 	 * SHA of the parent-repo commit the task branch was created on top of, so
 	 * {@link mergeTaskBranches} can cherry-pick the range `baseSha..branchName`
@@ -900,14 +926,14 @@ export interface CommitToBranchResult {
 	baseSha?: string;
 }
 
-function baselineHasRootWip(baseline: RepoBaseline): boolean {
+function baselineHasWip(baseline: RepoBaseline): boolean {
 	return !!(baseline.staged.trim() || baseline.unstaged.trim() || baseline.untrackedPatch.trim());
 }
 
 /**
  * Baseline WIP context needed to safely apply a delta patch whose hunks were
  * captured against `HEAD + WIP` (see {@link captureRepoDeltaPatch}). Passed
- * whenever {@link baselineHasRootWip} is true so {@link patchTree} can replay
+ * whenever {@link baselineHasWip} is true so {@link patchTree} can replay
  * the WIP first, then rewind WIP-only files after applying the delta.
  */
 interface BaselineWipContext {
@@ -1019,6 +1045,7 @@ async function commitPatch(
 
 interface FilteredAgentReplayOptions {
 	baseline: WorktreeBaseline;
+	replay?: ReplayBase;
 	commitMessage?: (diff: string) => Promise<string | null>;
 	fallbackMessage: string;
 	isolationDir: string;
@@ -1029,45 +1056,45 @@ interface FilteredAgentReplayOptions {
 }
 
 /**
- * `treeish` with the baseline WIP applied, or bare `treeish` when the WIP does
- * not apply there (it was captured against the baseline commit).
- */
-async function dirtyTreeAt(repoDir: string, treeish: string, baselineWip: readonly string[]): Promise<string> {
-	try {
-		return await writeSyntheticTree(repoDir, treeish, baselineWip);
-	} catch (error) {
-		if (!vcs.isVcsError(error)) throw error;
-		return writeSyntheticTree(repoDir, treeish, []);
-	}
-}
-
-/**
  * Rewrite each agent commit against the captured baseline WIP so user
  * staged/unstaged/untracked changes never enter the task history. Returns the
  * tip commit (the baseline sha when nothing survived filtering).
  */
 async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Promise<string> {
 	const baselineSha = opts.baseline.root.headCommit;
+	const { replay } = opts;
 	const repo = vcs.requireGit(opts.repoRoot);
 	const isolationRepo = vcs.requireGit(opts.isolationDir);
-	const agentCommits = await isolationRepo.revListRange(baselineSha, opts.isolationHead);
+	// Replay a rewrite as one change to the original checkout. Earlier
+	// rebase steps lack the user's later commits and would undo them.
+	// Keep the task's subsequent commits separate, with their authors.
+	const rewrite = replay && "rewrite" in replay ? replay.rewrite : undefined;
+	const agentCommits = await isolationRepo.revListRange(rewrite ?? baselineSha, opts.isolationHead);
+	if (rewrite) agentCommits.unshift(rewrite);
 	const baselineWip = [opts.baseline.root.staged, opts.baseline.root.unstaged, opts.baseline.root.untrackedPatch];
-	// Seed the parent ODB with the dirty-side blobs needed by `git apply
-	// --3way`. Isolation repositories can read parent objects, but the parent
-	// cannot read objects created only inside isolation.
-	await writeSyntheticTree(opts.repoRoot, baselineSha, baselineWip);
-	const dirtyBaselineTree = await writeSyntheticTree(opts.isolationDir, baselineSha, baselineWip);
-	// The agent can branch from a commit older than the baseline (`git switch
-	// -c work <older>`). Measure its work from where it forked, or every state
-	// below also undoes what the baseline commit added since that fork.
-	const forkSha = (await isolationRepo.mergeBase(baselineSha, opts.isolationHead)) ?? baselineSha;
-	const dirtyForkTree =
-		forkSha === baselineSha ? dirtyBaselineTree : await dirtyTreeAt(opts.isolationDir, forkSha, baselineWip);
+	let baselineTree = baselineSha;
+	if (baselineHasWip(opts.baseline.root)) {
+		// Seed the parent ODB with the dirty-side blobs needed by three-way apply.
+		// The parent cannot read objects created only inside isolation.
+		await writeSyntheticTree(opts.repoRoot, baselineSha, baselineWip);
+		baselineTree = await writeSyntheticTree(opts.isolationDir, baselineSha, baselineWip);
+	}
 	let tip = baselineSha;
 	let previousFilteredTree = baselineSha;
 
 	for (const commitSha of agentCommits) {
-		const taskStatePatch = await diffTreeOrEmpty(isolationRepo, dirtyForkTree, `${commitSha}^{tree}`);
+		let taskStatePatch = await isolationRepo.diffTree(baselineTree, commitSha, true);
+		if (replay && "fork" in replay && taskStatePatch.trim()) {
+			const delta = await reconcileFork(isolationRepo, {
+				forkTree: replay.fork,
+				headCommit: baselineSha,
+				baselineTree,
+				currentTree: commitSha,
+				patch: taskStatePatch,
+			});
+			if (delta.conflicted) throw new Error(`Task commit ${commitSha} conflicts with the starting checkout`);
+			taskStatePatch = delta.patch;
+		}
 		// The delta is captured against `HEAD + baseline WIP`, so synthesise the
 		// filtered tree through `patchTree` with that WIP context: hunks that
 		// touch WIP paths — including deletions of untracked WIP the agent never
@@ -1134,13 +1161,9 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
  * branch ref is written once the whole chain exists, so no checkout is ever
  * materialised and a crash mid-capture leaves no branch or worktree behind.
  *
- * If the agent committed inside isolation (HEAD moved past
- * `baseline.root.headCommit`), clean-baseline runs fetch the raw commit range
- * into the parent repo and later cherry-pick `baseSha..branchName`, preserving
- * every message and author verbatim. Dirty-baseline runs rewrite each agent
- * commit against the captured baseline WIP before committing it to the task
- * branch, so user staged/unstaged/untracked changes present at isolation
- * start are not replayed into the parent commit history.
+ * Clean runs based on the parent's history fetch the raw commit range.
+ * Diverged histories and dirty checkouts replay each commit against the
+ * same starting state as patch capture, preserving its message and author.
  *
  * If the agent did not commit, the captured delta is collapsed onto a single
  * branch commit with an AI-generated (or fallback) message.
@@ -1162,7 +1185,10 @@ export async function commitToBranch(
 	const isolationHead = (await isolationRepo.headSha()) ?? "";
 	const agentCommitted = isolationHead !== "" && isolationHead !== baselineSha;
 
-	const { rootPatch, nestedPatches } = delta ?? (await captureDeltaPatch(isolationDir, baseline));
+	const captured = delta ?? (await captureDeltaPatch(isolationDir, baseline));
+	// Never feed a fork-relative conflict to patchTree or cherry-pick.
+	if (captured.rootPatchConflicted) return captured;
+	const { rootPatch, nestedPatches } = captured;
 	if (!rootPatch.trim() && nestedPatches.length === 0) return null;
 	if (!rootPatch.trim()) return { rootPatch, nestedPatches };
 
@@ -1172,9 +1198,10 @@ export async function commitToBranch(
 	const fallbackMessage = description || taskId;
 
 	let tip: string;
-	if (agentCommitted && baselineHasRootWip(baseline.root)) {
+	if (agentCommitted && (captured.rootReplay || baselineHasWip(baseline.root))) {
 		tip = await replayFilteredAgentCommits({
 			baseline,
+			replay: captured.rootReplay,
 			commitMessage,
 			fallbackMessage,
 			isolationDir,
@@ -1193,7 +1220,7 @@ export async function commitToBranch(
 		// Leftover = anything still uncommitted in isolation on top of the
 		// agent's last commit (staged, unstaged, untracked). The agent didn't
 		// commit it, so it goes in as one AI-summarized trailing commit.
-		const leftoverPatch = await captureRepoDeltaPatch(isolationDir, {
+		const { patch: leftoverPatch } = await captureRepoDeltaPatch(isolationDir, {
 			repoRoot: isolationDir,
 			headCommit: isolationHead,
 			staged: "",
@@ -1207,7 +1234,7 @@ export async function commitToBranch(
 		}
 	} else {
 		const msg = (commitMessage && (await commitMessage(rootPatch))) || fallbackMessage;
-		const wip = baselineHasRootWip(baseline.root) ? baseline.root : undefined;
+		const wip = baselineHasWip(baseline.root) ? baseline.root : undefined;
 		tip = await commitPatch(repoRoot, baselineSha, taskId, rootPatch, msg, undefined, wip);
 	}
 
