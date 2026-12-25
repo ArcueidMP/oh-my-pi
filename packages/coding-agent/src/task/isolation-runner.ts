@@ -53,6 +53,7 @@ import {
 	type DeltaPatchResult,
 	ensureIsolation,
 	getRepoRoot,
+	headContains,
 	mergeTaskBranches,
 	type WorktreeBaseline,
 } from "./worktree";
@@ -324,6 +325,7 @@ async function trackChanges(workspace: IsolationWorkspace, repoRoot: string): Pr
 			baseline: async () => baseline,
 		};
 	}
+	const openedAt = await vcs.git(workspace.dir)?.headSha();
 	let pending: Promise<WorktreeBaseline> | undefined;
 	const baseline = (): Promise<WorktreeBaseline> => {
 		const read =
@@ -337,7 +339,10 @@ async function trackChanges(workspace: IsolationWorkspace, repoRoot: string): Pr
 	};
 	return {
 		delta: async () => {
-			const rootPatch = await start.rootPatch();
+			// Once HEAD leaves the starting commit (a checkout of an older one), the
+			// files also undo that commit; telling that apart takes the baseline.
+			const moved = openedAt && !(await headContains(workspace.dir, openedAt));
+			const rootPatch = moved ? undefined : await start.rootPatch();
 			if (rootPatch !== undefined) return { rootPatch, nestedPatches: [] };
 			return captureDeltaPatch(workspace.dir, await baseline());
 		},

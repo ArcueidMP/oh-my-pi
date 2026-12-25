@@ -8,6 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { clearWorktrees } from "@oh-my-pi/pi-coding-agent/cli/worktree-cli";
 import { setWorktreesDir } from "@oh-my-pi/pi-utils";
+import { $ } from "bun";
 import * as client from "../../src/ovnfs/client";
 import * as daemon from "../../src/ovnfs/daemon";
 import { ISOLATION_OWNER_FILE } from "../../src/task/isolation-ownership";
@@ -292,13 +293,18 @@ describe("ovnfs checkout recovery", () => {
 		}
 	});
 
-	/** A daemon that captured `repo` as one repository on capture `b_1`, serving `features`. */
-	function captureDaemon(repo: string, features: string[], handle: (op: DaemonOp) => unknown): void {
+	/** A daemon that captured `repo` as one repository on capture `b_1`, serving `features` and checkouts under `mount`. */
+	function captureDaemon(
+		repo: string,
+		features: string[],
+		handle: (op: DaemonOp) => unknown,
+		mount = "/mnt/ovnfs",
+	): void {
 		vi.spyOn(client, "socketFeatures").mockResolvedValue(new Set(features));
 		mockDaemon(op => {
 			if (op.op === "new" && op.name && !op.base) {
 				return {
-					checkout: { name: op.name, path: `/mnt/ovnfs/${op.name}`, base: "b_1" },
+					checkout: { name: op.name, path: `${mount}/${op.name}`, base: "b_1" },
 					capture: { root: repo, repos: [""] },
 				};
 			}
@@ -433,5 +439,70 @@ describe("ovnfs checkout recovery", () => {
 		expect(committed).toHaveBeenCalledTimes(1);
 		expect(committed.mock.calls[0]?.[1]).toBe(baseline);
 		expect(committed.mock.calls[0]?.[5]).toEqual({ rootPatch: binaryPatch, nestedPatches: [] });
+	});
+
+	// The daemon compares files, so once the task ends on a commit without the user's last one,
+	// its patch also undoes that commit.
+	it.each([
+		{ ends: "past the starting commit", start: "HEAD", baselines: 0 },
+		{ ends: "on an older commit", start: "HEAD~1", baselines: 1 },
+	])("hands back only the task's changes when it ends $ends", async ({ start, baselines }) => {
+		const repo = await makeRepo("repo");
+		const git = (dir: string, ...args: string[]) =>
+			$`git -c user.email=t@t -c user.name=t -c commit.gpgsign=false ${args}`.cwd(dir).quiet().text();
+		await git(repo, "init", "-q", "-b", "main");
+		for (const file of ["task.txt", "user.txt"]) {
+			await Bun.write(path.join(repo, file), "base\n");
+			await git(repo, "add", file);
+			await git(repo, "commit", "-qm", file);
+		}
+		const opened = (await git(repo, "rev-parse", "HEAD")).trim();
+		const mount = path.join(root, "mnt");
+		captureDaemon(
+			repo,
+			["new.base", "diff.binary"],
+			async op => {
+				if (op.op === "diff") {
+					return {
+						patch: await git(path.join(mount, op.checkout ?? ""), "diff", "--binary", opened),
+						binary: true,
+					};
+				}
+				if (op.op !== "new") return {};
+				const checkout = { name: op.name, path: path.join(mount, op.name ?? ""), base: op.base };
+				await fs.cp(repo, checkout.path, { recursive: true });
+				return { checkout };
+			},
+			mount,
+		);
+		const captured = vi.spyOn(worktreeModule, "captureIsolationBaseline");
+		const succeeded = taskResult("Task", "task", { output: "done", durationMs: 1, requests: 0 });
+		vi.spyOn(executorModule, "runSubprocess").mockImplementation(async ({ worktree = "" }) => {
+			await git(worktree, "switch", "-qc", "work", start);
+			await Bun.write(path.join(worktree, "task.txt"), "agent\n");
+			await git(worktree, "commit", "-qam", "agent");
+			return succeeded;
+		});
+
+		const result = await isolationRunner.runIsolatedSubprocess({
+			baseOptions: executorOptions("Task", { cwd: repo, keepAlive: false }),
+			context: { repoRoot: repo },
+			openWorkspace: async (repoRoot, agentId) => {
+				const workspace = await ovnfsWorkspace(COMMAND)(repoRoot, agentId);
+				await fs.cp(repo, workspace.dir, { recursive: true });
+				return workspace;
+			},
+			agentId: "Task",
+			mergeMode: "patch",
+			artifactsDir: path.join(root, "artifacts"),
+			buildFailureResult: error => ({ ...succeeded, exitCode: 1, error: String(error) }),
+		});
+
+		expect(result.error).toBeUndefined();
+		const patch = await Bun.file(result.patchPath ?? "").text();
+		expect(patch.match(/^diff --git .*$/gm)).toEqual(["diff --git a/task.txt b/task.txt"]);
+		expect(patch).toContain("+agent");
+		// A second checkout is opened for the baseline only when the files alone can't tell.
+		expect(captured).toHaveBeenCalledTimes(baselines);
 	});
 });

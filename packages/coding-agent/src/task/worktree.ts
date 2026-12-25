@@ -22,6 +22,8 @@ const TASK_ISOLATION_DIR_PREFIX = "t";
 const TASK_ISOLATION_DIR_DIGEST_CHARS = 9;
 const TASK_ISOLATION_MOUNT_DIR = "m";
 const GIT_NETWORK_TIMEOUT_MS = 30 * 60 * 1000;
+/** Git's empty tree: the fork point of a branch that shares no history with the baseline. */
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 type IsoBackendKind = natives.IsoBackendKind;
 async function diffTreeOrEmpty(repo: VcsGitRepo, base: string, head: string): Promise<string> {
 	try {
@@ -36,6 +38,8 @@ async function diffTreeOrEmpty(repo: VcsGitRepo, base: string, head: string): Pr
 export interface RepoBaseline {
 	repoRoot: string;
 	headCommit: string;
+	/** Where HEAD stood ({@link headPlace}); unset counts as moved. */
+	headPlace?: string;
 	staged: string;
 	unstaged: string;
 	untracked: string[];
@@ -243,6 +247,23 @@ async function captureUntrackedPatch(
 	return untrackedDiffs.filter((diff): diff is string => !!diff?.trim()).join("\n");
 }
 
+/** Whether the checkout at `dir` is on `commit` or a descendant of it. */
+export async function headContains(dir: string, commit: string): Promise<boolean> {
+	const repo = vcs.requireGit(dir);
+	const head = await repo.headSha();
+	return head === commit || (!!head && (await repo.mergeBase(commit, head)) === commit);
+}
+
+/**
+ * The branch HEAD is on and what the last `checkout` or `switch` left
+ * (`@{-1}`). Another checkout changes it; a commit, amend, rebase or reset does
+ * not.
+ */
+async function headPlace(repo: VcsGitRepo): Promise<string> {
+	const [branch, left] = await Promise.all([repo.currentBranch(), repo.resolveRef("@{-1}")]);
+	return `${branch ?? ""} ${left ?? ""}`;
+}
+
 /**
  * Capture a repo's pre-spawn baseline: head, staged and unstaged binary diffs,
  * and the untracked-file patch, keeping the buffered content under
@@ -289,7 +310,7 @@ async function captureRepoBaseline(repoRoot: string, budgetBytes: number): Promi
 		throw new IsolationBaselineTooLargeError(repoRoot, contentBytes, budgetBytes);
 	}
 	const untrackedPatch = await captureUntrackedPatch(repoRoot, untracked, repo);
-	return { repoRoot, headCommit, staged, unstaged, untracked, untrackedPatch };
+	return { repoRoot, headCommit, headPlace: await headPlace(repo), staged, unstaged, untracked, untrackedPatch };
 }
 
 interface SyntheticTreeOptions {
@@ -446,7 +467,72 @@ async function captureRepoDeltaPatch(repoDir: string, rb: RepoBaseline, objectRe
 		unchanged.size === 0 ? currentUntrackedPatch : omitPatchFiles(currentUntrackedPatch, unchanged),
 	]);
 
-	return diffTreeOrEmpty(objectRepo, baselineTree, currentTree);
+	const patch = await diffTreeOrEmpty(objectRepo, baselineTree, currentTree);
+	if (!patch.trim() || !currentHead || (await headContains(repoDir, rb.headCommit))) return patch;
+	return deltaOffBaseline({ repo, currentHead, baseline: rb, baselineTree, currentTree, patch, objectRepoDir });
+}
+
+interface OffBaselineDelta {
+	/** The repository the task worked in. */
+	repo: VcsGitRepo;
+	currentHead: string;
+	baseline: RepoBaseline;
+	baselineTree: string;
+	currentTree: string;
+	/** `baselineTree..currentTree`. */
+	patch: string;
+	/** Checkout whose object store holds both trees. */
+	objectRepoDir: string;
+}
+
+/**
+ * The task's changes when its HEAD no longer contains the baseline commit.
+ *
+ * A task that rewrote that commit (amend, squash, rebase) still builds on it, so
+ * the diff from the baseline holds. One that left it (`git switch -c fix
+ * <older>`, another branch, `git reset --hard <older>`) has a tree without it:
+ * that diff also undoes the user's commits and uncommitted edits. Its changes
+ * are those since the fork point, merged onto the baseline as a cherry-pick
+ * would. If they conflict there, they are returned as the task made them, which
+ * the merge-back refuses to apply.
+ */
+async function deltaOffBaseline(delta: OffBaselineDelta): Promise<string> {
+	const { repo, currentHead, baseline, baselineTree, currentTree, patch, objectRepoDir } = delta;
+	const objectRepo = vcs.requireGit(objectRepoDir);
+	const { headCommit } = baseline;
+	const fork = await repo.mergeBase(headCommit, currentHead);
+	// Rebuilt from a patch: a shallow parent may lack a fork commit the task fetched.
+	const forkTree = fork
+		? await writeSyntheticTree(objectRepoDir, headCommit, [await repo.diffTree(headCommit, fork, true)])
+		: EMPTY_TREE;
+	const forkPatch = await objectRepo.diffTree(forkTree, currentTree, true);
+	const offBaseline = new Set(patchTouchedFiles(patch));
+	const offFork = new Set(patchTouchedFiles(forkPatch));
+
+	// Whether the tree still has the baseline's commits shows in the files they
+	// changed: some match the baseline, or all are as they were at the fork. A mix
+	// is an amend that dropped a file or, after a checkout, a branch with only some
+	// of those commits. Without shared history a match means nothing.
+	const baselineFiles = await objectRepo.changedFiles({ base: forkTree, head: headCommit });
+	const kept = !!fork && baselineFiles.some(file => !offBaseline.has(file));
+	const dropped = baselineFiles.some(file => !offFork.has(file));
+	const switched = baseline.headPlace !== (await headPlace(repo));
+	if (kept && !(dropped && switched)) return patch;
+
+	// Files that match the baseline are the user's edits, carried along by the checkout.
+	const sections = splitPatchSections(filterPatchFiles(forkPatch, offBaseline));
+	const isBinary = (section: string): boolean => /^GIT binary patch$/m.test(section);
+	try {
+		// A 3-way apply overwrites a binary file whatever it holds; a plain one checks.
+		const withBinaries = await writeSyntheticTree(objectRepoDir, baselineTree, sections.filter(isBinary));
+		const text = sections.filter(section => !isBinary(section)).join("");
+		const merged = await writeSyntheticTree(objectRepoDir, withBinaries, [text], { threeWay: true });
+		return await objectRepo.diffTree(baselineTree, merged, true);
+	} catch (error) {
+		if (!vcs.isVcsError(error)) throw error;
+		// An amend that edits every file of the commit again conflicts with that commit.
+		return dropped || switched ? sections.join("") : patch;
+	}
 }
 
 function patchTouchedFiles(patch: string): string[] {
@@ -1009,17 +1095,6 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 		}
 		previousFilteredTree = currentFilteredTree;
 	}
-	// `rootPatch` is measured from the dirty baseline; rebase it onto the fork
-	// point like the commits above. Both the no-commit path and the leftover
-	// below use it.
-	const finalStatePatch =
-		forkSha === baselineSha
-			? opts.rootPatch
-			: await diffTreeOrEmpty(
-					isolationRepo,
-					dirtyForkTree,
-					await writeSyntheticTree(opts.isolationDir, dirtyBaselineTree, [opts.rootPatch]),
-				);
 	if (tip === baselineSha) {
 		// No filtered commit landed. Synthesising `HEAD + rootPatch` fails
 		// whenever rootPatch's WIP context can't be applied to a HEAD-only
@@ -1027,9 +1102,9 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 		// modifies — see #4136), so collapse the isolation output onto a
 		// single WIP-seeded commit, matching the no-agent-commit path. This
 		// also covers an agent that committed only baseline WIP.
-		if (!finalStatePatch.trim()) return tip;
-		const msg = (opts.commitMessage && (await opts.commitMessage(finalStatePatch))) || opts.fallbackMessage;
-		return commitPatch(opts.repoRoot, tip, opts.taskId, finalStatePatch, msg, undefined, opts.baseline.root);
+		if (!opts.rootPatch.trim()) return tip;
+		const msg = (opts.commitMessage && (await opts.commitMessage(opts.rootPatch))) || opts.fallbackMessage;
+		return commitPatch(opts.repoRoot, tip, opts.taskId, opts.rootPatch, msg, undefined, opts.baseline.root);
 	}
 	// Reconstruct the final HEAD-derived tree with the same dirty-side blobs
 	// and 3-way synthesis used above; anything left is uncommitted work. The
@@ -1040,7 +1115,7 @@ async function replayFilteredAgentCommits(opts: FilteredAgentReplayOptions): Pro
 		opts.repoRoot,
 		baselineSha,
 		opts.taskId,
-		finalStatePatch,
+		opts.rootPatch,
 		opts.baseline.root,
 	);
 	const leftoverPatch = await diffTreeOrEmpty(repo, previousFilteredTree, finalFilteredTree);
